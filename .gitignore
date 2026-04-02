@@ -1,0 +1,8 @@
+build/
+.movement/
+.aptos/
+node_modules/
+.env
+publish_payload.json
+*.log
+.DS_Store
