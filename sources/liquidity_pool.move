@@ -6,7 +6,8 @@
 ///   for explicit `coin::mint` / `coin::burn` of LP tokens via stored capabilities.
 ///
 /// # Fee model
-/// - Swap fee is read from `resil::fee::FeeConfig` (default 0.3%, max 1% bps) via timelock governance in `fee`.
+/// - Swap fee is read from `resil::fee::FeeConfig` (default 0.3%, max 1% bps). A slice of the **swap-fee delta**
+///   (`in - amount_after_swap_fee`) is skimmed to **`FeeConfig.treasury`** per **`protocol_fee_bps`** (remainder stays for LPs).
 /// - Fee is charged on the *input* amount; fee tokens remain in the pool reserves (LPs earn).
 ///
 /// # Parallel execution (Movement block-STM / Aptos Block-STM)
@@ -34,8 +35,8 @@
 ///   4. Normalize by **decimals**: human price ≈ `TWAP * 10^(dec_a - dec_b)` if both coins use standard metadata.  
 ///   5. Manipulation resistance follows the same economics as Uniswap V2 TWAP: cost scales with liquidity and
 ///      window length; prefer longer windows for high-value decisions.  
-///   6. The accumulator can approach `u128::MAX` over extreme duration or ratios; observe `E_ORACLE_CUMULATIVE_OVERFLOW`
-///      and design epochs or migration if needed.
+///   6. If the cumulative would exceed `u128::MAX`, the on-chain accumulator **saturates** at `u128::MAX` and
+///      emits **`OracleSaturated`** (pool remains operational; TWAP deltas become meaningless until migration).
 ///
 /// # Events (`0x1::event` via `aptos_framework::event`)
 /// - **`ResilSwapEvent`** — each swap: `sender`, `direction` (1 = A→B, 2 = B→A), `amount_in` / `amount_out` (raw),
@@ -86,8 +87,16 @@ module resil::liquidity_pool {
         direction: u8,
         amount_in: u64,
         amount_out: u64,
+        /// Input-side coin sent to `fee::treasury` from the swap-fee slice (`protocol_fee_bps` of fee delta).
+        protocol_fee_to_treasury: u64,
         reserve_a_after: u64,
         reserve_b_after: u64,
+        timestamp_secs: u64,
+    }
+
+    // Cumulative TWAP hit `u128::MAX` (saturation); indexers: `errors::oracle_accumulator_saturated_info()`.
+    #[event]
+    struct OracleSaturated has drop, store {
         timestamp_secs: u64,
     }
 
@@ -380,6 +389,7 @@ module resil::liquidity_pool {
         min_out: u64,
     ): Coin<CoinB> acquires Pool {
         assert!(!fee::protocol_paused(), errors::protocol_paused());
+        assert!(min_out > 0, errors::swap_min_out_zero());
         let pool = borrow_global_mut<Pool<CoinA, CoinB>>(@resil);
         let reserve_a = coin::value(&pool.reserve_a);
         let reserve_b = coin::value(&pool.reserve_b);
@@ -392,20 +402,27 @@ module resil::liquidity_pool {
         let amount_after_fee = fee::amount_after_swap_fee(in_amount, fee_bps);
         assert!(amount_after_fee > 0, errors::swap_post_fee_amount_zero());
 
+        let total_fee = in_amount - amount_after_fee;
+        let protocol_take = protocol_skim_from_fee_delta(total_fee, fee::protocol_fee_bps());
+
         let out_b = get_amount_out(amount_after_fee, reserve_a, reserve_b);
         assert!(out_b >= min_out, errors::slippage_too_high());
 
         coin::merge(&mut pool.reserve_a, coin_in);
+        if (protocol_take > 0) {
+            let skim_a = coin::extract(&mut pool.reserve_a, protocol_take);
+            coin::deposit(fee::treasury(), skim_a);
+        };
         let out_coin = coin::extract(&mut pool.reserve_b, out_b);
-        // Gas: post-swap reserves follow from pre-swap values + merge/extract amounts; avoids two
-        // `coin::value` traversals on the hot swap path.
-        let reserve_a_after = reserve_a + in_amount;
+        let merged_in = in_amount - protocol_take;
+        let reserve_a_after = reserve_a + merged_in;
         let reserve_b_after = reserve_b - out_b;
         event::emit(ResilSwapEvent {
             sender,
             direction: SWAP_DIRECTION_A_TO_B,
             amount_in: in_amount,
             amount_out: out_b,
+            protocol_fee_to_treasury: protocol_take,
             reserve_a_after,
             reserve_b_after,
             timestamp_secs: ts,
@@ -420,6 +437,7 @@ module resil::liquidity_pool {
         min_out: u64,
     ): Coin<CoinA> acquires Pool {
         assert!(!fee::protocol_paused(), errors::protocol_paused());
+        assert!(min_out > 0, errors::swap_min_out_zero());
         let pool = borrow_global_mut<Pool<CoinA, CoinB>>(@resil);
         let reserve_a = coin::value(&pool.reserve_a);
         let reserve_b = coin::value(&pool.reserve_b);
@@ -432,19 +450,27 @@ module resil::liquidity_pool {
         let amount_after_fee = fee::amount_after_swap_fee(in_amount, fee_bps);
         assert!(amount_after_fee > 0, errors::swap_post_fee_amount_zero());
 
+        let total_fee = in_amount - amount_after_fee;
+        let protocol_take = protocol_skim_from_fee_delta(total_fee, fee::protocol_fee_bps());
+
         let out_a = get_amount_out(amount_after_fee, reserve_b, reserve_a);
         assert!(out_a >= min_out, errors::slippage_too_high());
 
         coin::merge(&mut pool.reserve_b, coin_in);
+        if (protocol_take > 0) {
+            let skim_b = coin::extract(&mut pool.reserve_b, protocol_take);
+            coin::deposit(fee::treasury(), skim_b);
+        };
         let out_coin = coin::extract(&mut pool.reserve_a, out_a);
-        // Gas: same as `swap_exact_a_for_b` — derive post-swap reserves without re-reading `Coin`.
+        let merged_in = in_amount - protocol_take;
         let reserve_a_after = reserve_a - out_a;
-        let reserve_b_after = reserve_b + in_amount;
+        let reserve_b_after = reserve_b + merged_in;
         event::emit(ResilSwapEvent {
             sender,
             direction: SWAP_DIRECTION_B_TO_A,
             amount_in: in_amount,
             amount_out: out_a,
+            protocol_fee_to_treasury: protocol_take,
             reserve_a_after,
             reserve_b_after,
             timestamp_secs: ts,
@@ -460,6 +486,7 @@ module resil::liquidity_pool {
         min_out: u64,
     ) acquires Pool {
         assert!(!fee::protocol_paused(), errors::protocol_paused());
+        assert!(min_out > 0, errors::swap_min_out_zero());
         let sender = signer::address_of(user);
         if (!coin::is_account_registered<CoinB>(sender)) {
             coin::register<CoinB>(user);
@@ -476,6 +503,7 @@ module resil::liquidity_pool {
         min_out: u64,
     ) acquires Pool {
         assert!(!fee::protocol_paused(), errors::protocol_paused());
+        assert!(min_out > 0, errors::swap_min_out_zero());
         let sender = signer::address_of(user);
         if (!coin::is_account_registered<CoinA>(sender)) {
             coin::register<CoinA>(user);
@@ -549,8 +577,12 @@ module resil::liquidity_pool {
         };
         let inc = (reserve_b as u128) * (elapsed as u128) / (reserve_a as u128);
         let cur = pool.oracle_cumulative_a_in_b;
-        assert!(cur <= MAX_U128 - inc, errors::oracle_cumulative_overflow());
-        pool.oracle_cumulative_a_in_b = cur + inc;
+        if (cur <= MAX_U128 - inc) {
+            pool.oracle_cumulative_a_in_b = cur + inc;
+        } else {
+            pool.oracle_cumulative_a_in_b = MAX_U128;
+            event::emit(OracleSaturated { timestamp_secs: now });
+        };
         pool.oracle_last_timestamp_secs = now;
         now
     }
@@ -571,8 +603,11 @@ module resil::liquidity_pool {
         };
         let elapsed = now - last_ts;
         let inc = (reserve_b as u128) * (elapsed as u128) / (reserve_a as u128);
-        assert!(stored <= MAX_U128 - inc, errors::oracle_cumulative_overflow());
-        stored + inc
+        if (stored <= MAX_U128 - inc) {
+            stored + inc
+        } else {
+            MAX_U128
+        }
     }
 
     // --- Flash loan (hot potato) -------------------------------------------------
@@ -682,17 +717,40 @@ module resil::liquidity_pool {
         coin::merge(&mut pool.reserve_b, payment_b);
     }
 
-    /// Minimum repayment for one side: `loan + floor(loan * fee_bps / BPS)` (premium floor).
+    /// Minimum repayment: `loan + premium`; if `fee_bps > 0`, premium is at least **1 wei** (no free flash on dust).
     fun flash_min_repay(loan: u64, fee_bps: u64): u64 {
         if (loan == 0) {
             return 0
         };
         let bps = (fee::bps_denominator() as u128);
         let f = (fee_bps as u128);
-        let fee_amt = ((loan as u128) * f) / bps;
+        let fee_amt = if (f == 0) {
+            0u128
+        } else {
+            let raw = ((loan as u128) * f) / bps;
+            if (raw < 1) {
+                1u128
+            } else {
+                raw
+            }
+        };
         let total = (loan as u128) + fee_amt;
         assert!(total <= MAX_U64, errors::flash_min_repay_overflow());
         (total as u64)
+    }
+
+    /// Portion of the swap-fee delta (`in - amount_after_swap_fee`) sent to treasury, in bps of that delta.
+    fun protocol_skim_from_fee_delta(fee_delta: u64, protocol_fee_bps: u64): u64 {
+        if (fee_delta == 0 || protocol_fee_bps == 0) {
+            return 0
+        };
+        let bps = (fee::bps_denominator() as u128);
+        let t = ((fee_delta as u128) * (protocol_fee_bps as u128)) / bps;
+        if (t >= (fee_delta as u128)) {
+            fee_delta
+        } else {
+            (t as u64)
+        }
     }
 
     fun sqrt_u128(y: u128): u128 {

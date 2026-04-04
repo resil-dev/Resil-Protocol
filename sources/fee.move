@@ -3,8 +3,8 @@
 /// **Fee caps (0–1%):** `swap_fee_bps` and `protocol_fee_bps` are bounded by **`max_swap_fee_bps()`** (100 bps).
 /// Default swap fee remains **30 bps** (0.3%).
 ///
-/// **Treasury:** `FeeConfig.treasury` receives protocol-fee routing in future releases; today it is
-/// governance-set on-chain state for integrators and audits.
+/// **Treasury:** `FeeConfig.treasury` receives **`protocol_fee_bps`** of each swap’s fee delta (input coin),
+/// skimmed in `liquidity_pool` during swaps. The treasury account must **register** that coin type or `coin::deposit` aborts.
 ///
 /// **Timelock (DAO-ready):** Fee and treasury changes use **`GovernanceTimelock`**: the admin
 /// **`schedule_*`** updates; after **`timelock_delay_secs`** anyone may **`execute_*`** (permissionless

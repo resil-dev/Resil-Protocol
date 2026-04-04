@@ -170,7 +170,7 @@ export function createSwapPayload(params: {
   typeTagCoinB: string;
   /** Raw input amount to withdraw and swap. */
   amountIn: number;
-  /** Minimum output (slippage); use `getQuote` then apply tolerance, e.g. floor(quote * 99n / 100n). */
+  /** Minimum output (slippage); must be strictly positive on-chain. Use `getQuote` plus `minOutWithSlippageBps` (bumps dust to at least 1). */
   minOut: number;
   direction: SwapDirection;
 }): SwapPayloadData {
@@ -193,7 +193,10 @@ export function createSwapPayload(params: {
  */
 export function minOutWithSlippageBps(amountOut: bigint, slippageBps: bigint): bigint {
   if (slippageBps < 0n || slippageBps > BPS) throw new Error("slippageBps must be in [0, 10000]");
-  return (amountOut * (BPS - slippageBps)) / BPS;
+  const raw = (amountOut * (BPS - slippageBps)) / BPS;
+  // On-chain `swap_*` requires min_out > 0; bump dust quotes so txs do not abort.
+  if (amountOut > 0n && raw < 1n) return 1n;
+  return raw;
 }
 
 /** Example wiring (comment-only run — set addresses to your deployment). */
@@ -218,12 +221,15 @@ export async function exampleMain(aptos: Aptos, signerAddress: AccountAddress): 
     throw new Error("example: minOut exceeds safe integer; pass bigint path via your own payload builder");
   }
 
+  const minOutNum = Number(minOut);
+  if (minOutNum < 1) throw new Error("example: minOut must be >= 1 for on-chain swaps");
+
   const swapData = createSwapPayload({
     protocolAddress,
     typeTagCoinA: coinA,
     typeTagCoinB: coinB,
     amountIn: 1_000_000,
-    minOut: Number(minOut),
+    minOut: minOutNum,
     direction: "a_to_b",
   });
   console.log("swap payload:", swapData);

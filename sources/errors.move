@@ -105,6 +105,7 @@ module resil::errors {
     const E_SWAP_INPUT_ZERO: u64 = 401;
     const E_SWAP_POST_FEE_AMOUNT_ZERO: u64 = 402;
     const E_SLIPPAGE_TOO_HIGH: u64 = 403;
+    const E_SWAP_MIN_OUT_ZERO: u64 = 404;
 
     /// Reserves on the relevant leg are zero (cannot quote or swap).
     public fun swap_reserves_empty(): u64 { E_SWAP_RESERVES_EMPTY }
@@ -117,6 +118,9 @@ module resil::errors {
 
     /// Executed output is below user `min_out` (slippage bound).
     public fun slippage_too_high(): u64 { E_SLIPPAGE_TOO_HIGH }
+
+    /// `min_out` must be positive (guards zero-output swaps from bad routers / UX).
+    public fun swap_min_out_zero(): u64 { E_SWAP_MIN_OUT_ZERO }
 
     // =========================================================================
     // 5xx — Flash swap (hot potato)
@@ -162,7 +166,12 @@ module resil::errors {
     // =========================================================================
 
     const E_ORACLE_CUMULATIVE_OVERFLOW: u64 = 800;
+    /// Emitted as an event when the accumulator saturates; swaps no longer abort on overflow (see `OracleSaturated`).
+    const E_ORACLE_ACCUMULATOR_SATURATED_INFO: u64 = 801;
 
-    /// `oracle_cumulative_a_in_b` would exceed `u128::MAX` when applying elapsed time.
+    /// Legacy: accumulator updates used to abort with this code; prefer saturation + `OracleSaturated` event.
     public fun oracle_cumulative_overflow(): u64 { E_ORACLE_CUMULATIVE_OVERFLOW }
+
+    /// Off-chain / indexer mapping when `OracleSaturated` fires (no transaction abort).
+    public fun oracle_accumulator_saturated_info(): u64 { E_ORACLE_ACCUMULATOR_SATURATED_INFO }
 }
