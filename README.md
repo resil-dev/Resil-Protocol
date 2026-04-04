@@ -15,7 +15,7 @@ Resource-native constant-product AMM for [Movement Network M2](https://movementn
 | Pillar | What we ship |
 |--------|----------------|
 | **Safety** | Reserves modeled as `Coin<..>` resources; no duplicate or shadow balances off-ledger. |
-| **Fees** | Modular `FeeConfig` (default **30 bps** / 0.3%) with governance hooks and events — no redeploy to retune swap fees. |
+| **Fees** | Modular `FeeConfig` (default **30 bps** / 0.3%, cap **100 bps** / 1%) plus **`treasury`**; fee and treasury updates use a **`GovernanceTimelock`** (schedule → delay → permissionless `execute_*`, admin cancel). |
 | **Concurrency** | One `Pool<CoinA, CoinB>` resource type per canonical pair; disjoint pairs touch disjoint state keys for Block-STM. |
 | **Demo rails** | `FakeBTC` / `FakeUSDT` test assets and a TypeScript path to publish + seed liquidity on Movement testnet. |
 
@@ -24,9 +24,12 @@ Resource-native constant-product AMM for [Movement Network M2](https://movementn
 ## Technical excellence
 
 - **Modular architecture** — `fee`, `liquidity_pool`, and `test_utils` are separate concerns: governance-tunable fees, core AMM + LP math, and testnet-only assets without entangling production invariants.
+- **Indexer-friendly events** — `aptos_framework::event` / `#[event]`: swaps and LP mint/burn emit `ResilSwapEvent`, `ResilLiquidityMintEvent`, and `ResilLiquidityBurnEvent` with **sender**, **amounts**, **reserves after**, and **timestamp_secs**; fee governance emits `SwapFeeUpdated` / `ProtocolFeeUpdated` with **updated_by** and timestamp.
+- **Emergency pause** — `fee::IsPaused` at `@resil`; **`FeeConfig.admin`** toggles **`fee::set_protocol_paused`**. While paused, **swaps** and **add liquidity** abort (`104`); removes and flash paths stay available for unwind.
 - **Formal verification path** — Move Prover `spec` scaffolding on swap math and fee helpers (`pragma verify = false` until full pool invariants land); structured for incremental proofs on constant-product steps and fee bounds.
 - **Automated deployment** — TypeScript + `@aptos-labs/ts-sdk`: `build-publish-payload`, publish, pool creation, mint, and `add_liquidity_from_balance` for reproducible Movement testnet demos (`scripts/deploy.ts`).
 - **Flash swap capability** — Atomic flash liquidity via a **hot potato** `FlashLoanReceipt` (no `drop` / `copy` / `store` / `key`): `flash_swap` withdraws `CoinA`/`CoinB` against `pool_addr` and returns a linear receipt encoding min repayment (`loan + fee` from `fee::swap_fee_bps()`); `repay_flash_swap` **must** consume that receipt in the **same transaction** (composed script / programmable txn), restoring reserves and destroying the potato—so an unsettled flash cannot commit.
+- **Price observer (TWAP oracle)** — `get_cumulative_price_a_in_b` exposes a **`u128`** cumulative of spot `reserve_b/reserve_a` over on-chain seconds (Uniswap V2–style). External protocols read \((C_2-C_1)/(t_2-t_1)\) between calls for a manipulation-resistant **decentralized oracle**; normalize by coin decimals off-chain. Details and caveats are in the `liquidity_pool` module docstring.
 
 ---
 
@@ -50,7 +53,7 @@ Resil is shaped for that model:
 
 1. **Per-pair resources** — Each canonical pair `(CoinA, CoinB)` with `CoinA` structurally before `CoinB` stores its reserves in a dedicated `Pool<CoinA, CoinB>` at the protocol address. Trades on `ETH/USDT` and `ETH/DAI` do not contend on the same resource key.
 
-2. **Canonical ordering** — `comparator::compare_typed_locations` enforces a single pool identity per unordered pair, preventing duplicate liquidity fragmentation.
+2. **Canonical ordering** — `type_info::type_of` for each coin type, compared with `comparator::compare`, enforces a single pool identity per unordered pair, preventing duplicate liquidity fragmentation.
 
 3. **Read-mostly global fee cell** — `FeeConfig` lives once at `@resil`; swaps read a hot, rarely updated config version. The dominant write set remains per-pool reserves.
 
@@ -75,8 +78,8 @@ flowchart LR
 
 | Path | Description |
 |------|-------------|
-| `sources/liquidity_pool.move` | Core AMM: pool, LP token, swaps, liquidity, prover scaffolding. |
-| `sources/fee.move` | `FeeConfig`, governance entrypoints, `amount_after_swap_fee`. |
+| `sources/liquidity_pool.move` | Core AMM: pool, LP token, swaps, liquidity, flash loan, cumulative-price oracle, prover scaffolding. |
+| `sources/fee.move` | `FeeConfig` (admin, treasury, fees), `GovernanceTimelock`, schedule/execute/cancel for fees & treasury, pause, `amount_after_swap_fee`. |
 | `sources/test_utils.move` | `FakeBTC` / `FakeUSDT` + gated minters for testnet demos. |
 | `scripts/deploy.ts` | Publish + pool bootstrap using `@aptos-labs/ts-sdk` against Movement RPC. |
 | `Move.toml` | Package manifest; pins Movement `aptos-framework` git dependency. |
@@ -110,7 +113,7 @@ flowchart LR
 
    - Builds `publish_payload.json` via `move build-publish-payload` (detects `movement` or `aptos` on `PATH`, or set `MOVE_CLI`).
    - Publishes **ResilProtocol** with `resil = <your publisher address>`.
-   - **FeeConfig** is created automatically inside `liquidity_pool::init_module` (no extra transaction).
+   - **`FeeConfig`**, **`IsPaused`**, and **`GovernanceTimelock`** are created automatically in `liquidity_pool::init_module` / `fee::initialize` (no extra transaction).
    - Registers the **FakeBTC / FakeUSDT** pool, mints demo balances, and calls `add_liquidity_from_balance`.
 
    **First-run only:** `create_pool` aborts if the pool already exists. For iterative work, set `SKIP_PUBLISH=1` after a successful publish and adjust the script / submit follow-up txs manually.

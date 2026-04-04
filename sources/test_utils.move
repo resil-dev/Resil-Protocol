@@ -13,6 +13,8 @@ module resil::test_utils {
 
     use aptos_framework::coin::{Self, BurnCapability, MintCapability};
 
+    use resil::errors;
+
     /// Synthetic BTC-style asset for pool testing.
     struct FakeBTC has drop {}
 
@@ -27,12 +29,9 @@ module resil::test_utils {
         usdt_burn: BurnCapability<FakeUSDT>,
     }
 
-    const E_NOT_PUBLISHER: u64 = 1;
-    const E_ZERO_MINT: u64 = 2;
-
     fun init_module(publisher: &signer) {
         let addr = signer::address_of(publisher);
-        assert!(addr == @resil, E_NOT_PUBLISHER);
+        assert!(addr == @resil, errors::not_authorized_publisher());
 
         let (btc_burn, btc_freeze, btc_mint) = coin::initialize<FakeBTC>(
             publisher,
@@ -70,8 +69,8 @@ module resil::test_utils {
 
     /// Mint `FakeBTC` to `recipient` (must already have registered coin store). Caller must be `@resil`.
     public entry fun mint_fake_btc(admin: &signer, recipient: address, amount: u64) acquires DummyCaps {
-        assert!(signer::address_of(admin) == @resil, E_NOT_PUBLISHER);
-        assert!(amount > 0, E_ZERO_MINT);
+        assert!(signer::address_of(admin) == @resil, errors::not_authorized_publisher());
+        assert!(amount > 0, errors::test_mint_amount_zero());
         let caps = borrow_global<DummyCaps>(@resil);
         let c = coin::mint(amount, &caps.btc_mint);
         coin::deposit(recipient, c);
@@ -79,8 +78,8 @@ module resil::test_utils {
 
     /// Mint `FakeUSDT` to `recipient`. Caller must be `@resil`.
     public entry fun mint_fake_usdt(admin: &signer, recipient: address, amount: u64) acquires DummyCaps {
-        assert!(signer::address_of(admin) == @resil, E_NOT_PUBLISHER);
-        assert!(amount > 0, E_ZERO_MINT);
+        assert!(signer::address_of(admin) == @resil, errors::not_authorized_publisher());
+        assert!(amount > 0, errors::test_mint_amount_zero());
         let caps = borrow_global<DummyCaps>(@resil);
         let c = coin::mint(amount, &caps.usdt_mint);
         coin::deposit(recipient, c);
